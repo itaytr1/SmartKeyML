@@ -1,0 +1,105 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build English + Hebrew Offline Dictionary SQLite
+        run: |
+          python3 scripts/build_dictionaries.py --output Resources/dictionary.sqlite --max-words 28000 --dist2-top 5000
+          python3 scripts/verify_ml_logic.py
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Show Xcode Version
+        run: xcodebuild -version
+
+      - name: Run Swift ML & Dictionary Unit Tests
+        run: |
+          SIM_ID=$(xcrun simctl list devices available --json | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          candidates = []
+          for runtime, devs in sorted(data.items(), reverse=True):
+              if 'iOS' not in runtime:
+                  continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      candidates.append(d['udid'])
+          if not candidates:
+              raise SystemExit('No available iPhone simulator found')
+          print(candidates[0])
+          ")
+          echo "Testing on simulator: $SIM_ID"
+          xcodebuild test \
+            -project SmartKeyML.xcodeproj \
+            -scheme SmartKeyML \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned iOS Release Archive
+        run: |
+          xcodebuild archive \
+            -project SmartKeyML.xcodeproj \
+            -scheme SmartKeyML \
+            -destination "generic/platform=iOS" \
+            -archivePath build/SmartKeyML.xcarchive \
+            -configuration Release \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Unsigned IPA for Sideloadly / SideStore / AltStore
+        run: |
+          rm -rf Payload SmartKeyML-Unsigned.ipa
+          mkdir -p Payload
+          cp -r build/SmartKeyML.xcarchive/Products/Applications/SmartKeyML.app Payload/
+
+          # Verify keyboard extension and dictionary were embedded cleanly
+          test -d Payload/SmartKeyML.app/PlugIns/SmartKeyKeyboardExtension.appex
+          test -f Payload/SmartKeyML.app/PlugIns/SmartKeyKeyboardExtension.appex/dictionary.sqlite
+
+          # Strip any stray code signatures so sideloaders sign cleanly with your Apple ID
+          find Payload/SmartKeyML.app -name "_CodeSignature" -exec rm -rf {} + || true
+
+          zip -qry SmartKeyML-Unsigned.ipa Payload
+          ls -lh SmartKeyML-Unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartKeyML-Unsigned-IPA
+          path: SmartKeyML-Unsigned.ipa
+          retention-days: 30
+
+      - name: Attach IPA to GitHub Release (on version tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SmartKeyML-Unsigned.ipa
